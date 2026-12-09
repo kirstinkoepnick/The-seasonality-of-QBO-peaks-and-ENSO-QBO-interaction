@@ -22,7 +22,7 @@ import numpy as np
 import xarray as xr
 
 # scipy is required for butter/filtfilt
-from scipy.signal import butter, filtfilt
+from scipy.signal import butter, filtfilt, find_peaks
 
 
 PLEV_HPA = 50
@@ -41,7 +41,7 @@ ua_patterns = {
     "CESM2-WACCM":      "/glade/collections/cmip/CMIP6/CMIP/NCAR/CESM2-WACCM/piControl/r1i1p1f1/Amon/ua/gn/v20190320/*.nc",
     "CNRM-CM6-1":       "/glade/collections/cmip/CMIP6/CMIP/CNRM-CERFACS/CNRM-CM6-1/piControl/r1i1p1f2/Amon/ua/gr/v20180814/ua/*.nc",
     "CNRM-ESM2-1":      "/glade/collections/cmip/CMIP6/CMIP/CNRM-CERFACS/CNRM-ESM2-1/piControl/r1i1p1f2/Amon/ua/gr/v20181115/ua/*.nc", 
-    "E3SM-1-0":         "/glade/collections/cmip/CMIP6/CMIP/E3SM-Project/E3SM-1-0/piControl/r1i1p1f1/Amon/ua/gr/v20190723/ua/*.nc",
+    "E3SM-1-0":         "/glade/campaign/univ/uhar0025/kkoepnick/cmip6/E3SM-1-0/ua/Amon/ua*.nc",
     "EC-Earth3":        "/glade/campaign/univ/uhar0025/kkoepnick/cmip6/EC-Earth3/ua/Amon/ua*.nc",
     # corrupted!! "EC-Earth3-Veg":    "/glade/collections/cmip/CMIP6/CMIP/EC-Earth-Consortium/EC-Earth3-Veg/piControl/r1i1p1f1/Amon/ua/gr/v20190619/ua/*.nc", corrupted!!!
     "GFDL-ESM4":        "/glade/collections/cmip/CMIP6/CMIP/NOAA-GFDL/GFDL-ESM4/piControl/r1i1p1f1/Amon/ua/gr1/v20180701/ua/*.nc",
@@ -219,7 +219,7 @@ def bootstrap_mean_ci(data, n_boot=10000, ci=95, rng=None):
     return mean_data, lo, hi
 
 
-def run_one_model(model: str, nboot: int, ci: float, qbo_threshold: float, seed: int | None):
+def run_one_model(model: str, nboot: int, ci: float, seed: int | None):
     if model not in ua_patterns:
         raise KeyError(f"Model '{model}' not found in ua_patterns. Options: {sorted(ua_patterns)}")
     if model not in tos_patterns:
@@ -229,46 +229,37 @@ def run_one_model(model: str, nboot: int, ci: float, qbo_threshold: float, seed:
     qbo = qbo_index_from_cmip(ua_patterns[model])
     qbo_bp = bandpass_filter_1d_numpy(qbo, low_per=36, high_per=12, order=3)
     qbo_3m = three_month_composite(qbo_bp)
-
+    qbo_values = np.asarray(qbo_3m.values, dtype=float)
+    qbo_thr = float(np.nanstd(qbo_values))  # 1std of the 3-month QBO index
+    
+    west_idx, _ = find_peaks(qbo_values, height=qbo_thr, distance=15)
+    east_idx, _ = find_peaks(-qbo_values, height=qbo_thr, distance=15)
+    
+    qbow_peak_mask = xr.DataArray(np.isin(np.arange(len(qbo_3m)), west_idx), coords={"time": qbo_3m.time}, dims=("time"))
+    qboe_peak_mask = xr.DataArray(np.isin(np.arange(len(qbo_3m)), east_idx), coords={"time": qbo_3m.time}, dims=("time"))
     # --- Niño3.4: tos anomalies, then detrend ---
     n34 = compute_nino34_from_tos(tos_patterns[model])
     n34_dt = detrend_1d(n34)
     n34_3m = three_month_composite(n34_dt)
 
     # --- Align ---
-    qbo_3m, n34_3m = xr.align(qbo_3m, n34_3m, join="inner")
-
-    # ENSO threshold = 1 std for this model
-    enso_threshold = float(n34_3m.std())
-
-    # --- determine QBO threshold (model-relative "auto" if qbo_threshold <= 0) ---
-    # If user passed <=0 treat as auto: 1 * std(qbo_3m). If that yields too few events,
-    # fall back to 80th percentile of |qbo_3m|.
-    if qbo_threshold <= 0:
-        qbo_thr = float(qbo_3m.std()) * 2
-        method = "sigma"
-    else:
-        qbo_thr = float(qbo_threshold)
-        method = "fixed"
-
-    # compute counts for diagnostics
-    n_qbow = int((qbo_3m > qbo_thr).sum().item())
-    n_qboe = int((qbo_3m < -qbo_thr).sum().item())
-
-    # require a minimum number of events
-    min_events_total = 8
+    # Align Niño values and the already-identified QBO peaks by date
+    qbo_3m, n34_3m, qbow_mask, qboe_mask = xr.align(qbo_3m, n34_3m, qbow_peak_mask, qboe_peak_mask, join="inner")
     
-    if (n_qbow + n_qboe) < min_events_total:
-        raise ValueError(
-            f"{model}: Too few QBO events ({n_qbow+n_qboe}) "
-            f"using 1σ threshold ({qbo_thr:.2f} m/s)."
-        )
-
-    # Final masks
-    qboe_mask = qbo_3m < -qbo_thr #easterly phase
-    qbow_mask = qbo_3m > qbo_thr  #westerly phase
+    enso_threshold = float(n34_3m.std())
+    
+    n_qbow = int(qbow_mask.sum())
+    n_qboe = int(qboe_mask.sum())
+    
+    if n_qbow + n_qboe < 8:
+        raise ValueError(f"{model}: only {n_qbow + n_qboe} aligned QBO peaks")
+    
     lanina_mask = n34_3m < -enso_threshold
-    elnino_mask = n34_3m >  enso_threshold
+    elnino_mask = n34_3m > enso_threshold
+    
+    method = "1sigma_peaks_15months"
+    
+    print(f"{model}: 1std QBO threshold = {qbo_thr:.2f} m/s; QBOW peaks = {n_qbow}; QBOE peaks = {n_qboe}")
 
     # Diagnostic prints
     print(f"Model {model}: qbo_threshold_used = {qbo_thr:.3f} (method={method})")
@@ -332,10 +323,9 @@ def save_npz(outpath: str, results: dict):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("model", help="CMIP6 model name (key in ua_patterns/tos_patterns)")
-    p.add_argument("--outdir", default="bootstrap_results", help="Output directory for .npz")
+    p.add_argument("--outdir", default="bootstrap_results_1sigma_peaks_15months", help="Output directory for .npz")
     p.add_argument("--nboot", type=int, default=10000, help="Bootstrap samples per month")
     p.add_argument("--ci", type=float, default=95.0, help="Confidence interval percent")
-    p.add_argument("--qbo-threshold", type=float, default=5.0, help="QBO threshold in m/s for event definition")
     p.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility")
     args = p.parse_args()
 
@@ -343,7 +333,6 @@ def main():
         model=args.model,
         nboot=args.nboot,
         ci=args.ci,
-        qbo_threshold=args.qbo_threshold,
         seed=args.seed,
     )
 

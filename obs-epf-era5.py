@@ -7,6 +7,8 @@ from scipy.signal import welch
 from scipy.signal import butter, filtfilt, find_peaks
 import pandas as pd
 import sys
+import dask
+from dask.diagnostics import ProgressBar
 
 # --- helpers ---------------------------------------------------
 def norm_time(ds):
@@ -58,7 +60,7 @@ def get_files(param_code, short_name):
 def make_preprocess(varname):
     def _preprocess(ds):
         ds = norm_time(ds)
-        ds = ds.sel(latitude=slice(5, -5))
+        ds = ds.sel(latitude=slice(10, -10))
         return ds[[varname]]
     return _preprocess
 
@@ -75,7 +77,7 @@ def load_era5_daily_fast(param_code, short_name, varname):
         concat_dim="time",
         preprocess=make_preprocess(varname),
         chunks={"time": 24},
-        parallel=True,
+        parallel=False,
         data_vars="minimal",
         coords="minimal",
         compat="override",
@@ -88,7 +90,7 @@ def load_era5_daily_fast(param_code, short_name, varname):
     # daily mean after spatial/level subset
     da = da.resample(time="1D").mean()
 
-    return da.chunk({"time": 365})
+    return da
 
 print("loading variables...")
 u_era5 = load_era5_daily_fast("131", "u", "U")
@@ -96,116 +98,146 @@ v_era5 = load_era5_daily_fast("132", "v", "V")
 w_era5 = load_era5_daily_fast("135", "w", "W")
 t_era5 = load_era5_daily_fast("130", "t", "T")
 
-def compute_Fz_latmean(
-    u, v, omega, T,
-    lat_bounds=(-5, 5),
-    lon_dim="longitude",
-    lat_dim="latitude",
-    p_dim="level",
-):
-    a = 6.371e6
+def compute_epf_tem(u, v, omega, T, lon_dim="longitude", lat_dim="latitude", p_dim="level"):
+    """Daily TEM Fz and full divergence, matching ep-flux-cmip6-2.py."""
+    a = 6_371_000.0
     Omega = 7.292115e-5
     Rd = 287.05
     Cp = 1004.0
     P0 = 100000.0
     H = 7000.0
 
-    # pressure in Pa
+    # Reanalysis pressure coordinates are normally hPa; use Pa as in CMIP.
     p = u[p_dim]
     p_pa = p * 100.0 if float(p.max()) < 2000 else p
-
-    # align pressure coordinate consistently
     u = u.assign_coords({p_dim: p_pa})
     v = v.assign_coords({p_dim: p_pa})
     omega = omega.assign_coords({p_dim: p_pa})
     T = T.assign_coords({p_dim: p_pa})
+    u, v, omega, T = xr.align(u, v, omega, T, join="inner")
 
-    # sort pressure if needed
-    if not np.all(np.diff(p_pa.values) > 0):
-        u = u.sortby(p_dim)
-        v = v.sortby(p_dim)
-        omega = omega.sortby(p_dim)
-        T = T.sortby(p_dim)
-    p_pa = u[p_dim]
+    u = u.sortby(p_dim)
+    v = v.sortby(p_dim)
+    omega = omega.sortby(p_dim)
+    T = T.sortby(p_dim)
+    u = u.sortby(lat_dim)
+    v = v.sortby(lat_dim)
+    omega = omega.sortby(lat_dim)
+    T = T.sortby(lat_dim)
 
-    latr = np.deg2rad(u[lat_dim])
-    cosphi = xr.DataArray(np.cos(latr), dims=[lat_dim], coords={lat_dim: u[lat_dim]})
-    f = xr.DataArray(2 * Omega * np.sin(latr), dims=[lat_dim], coords={lat_dim: u[lat_dim]})
+    p = T[p_dim]
+    lat = T[lat_dim]
+    if p.size < 3 or lat.size < 3:
+        raise ValueError("EP flux divergence requires at least three pressure levels and latitudes")
 
-    theta = T * (P0 / p_pa) ** (Rd / Cp)
+    phi = xr.DataArray(np.deg2rad(lat.values), dims=(lat_dim,), coords={lat_dim: lat})
+    cosphi = np.cos(phi)
+    f = 2.0 * Omega * np.sin(phi)
+    zstar = -H * np.log(p / P0)
+    dz_dp = zstar.differentiate(p_dim)
+    dphi_dlat = phi.differentiate(lat_dim)
 
+    theta = T * (P0 / p) ** (Rd / Cp)
     ubar = u.mean(lon_dim)
     thbar = theta.mean(lon_dim)
+    Tbar = T.mean(lon_dim)
 
     up = u - ubar
     vp = v - v.mean(lon_dim)
     thp = theta - thbar
-
     vpthp_bar = (vp * thp).mean(lon_dim)
+    upvp_bar = (up * vp).mean(lon_dim)
 
-    # log-pressure height
-    zstar = xr.DataArray(
-        -H * np.log(p_pa / P0),
-        dims=[p_dim],
-        coords={p_dim: p_pa},
-    )
-
-    thbar_z = thbar.differentiate(p_dim) / zstar.differentiate(p_dim)
+    rho0 = p / (Rd * Tbar)
+    thbar_z = thbar.differentiate(p_dim) / dz_dp
     thbar_z = thbar_z.where(np.abs(thbar_z) > 1e-10)
+    ubar_z = ubar.differentiate(p_dim) / dz_dp
 
-    # omega -> log-pressure vertical velocity
-    zdot = -H * omega / p_pa
+    # omega = dp/dt; zdot = d[-H ln(p/P0)]/dt.
+    zdot = -H * omega / p
     zdotp = zdot - zdot.mean(lon_dim)
     zdotup_bar = (zdotp * up).mean(lon_dim)
 
-    # density from zonal-mean T
-    Tbar = T.mean(lon_dim)
-    rho0 = p_pa / (Rd * Tbar)
+    d_ubarcos_dphi = (ubar * cosphi).differentiate(lat_dim) / dphi_dlat
+    bracket = f - d_ubarcos_dphi / (a * cosphi)
+    heat_flux_ratio = vpthp_bar / thbar_z
 
-    # absolute-vorticity-like bracket
-    phi = xr.DataArray(latr, dims=[lat_dim], coords={lat_dim: u[lat_dim]})
-    dphi_dlat = phi.differentiate(lat_dim)
-    dudphi_term = (ubar * cosphi).differentiate(lat_dim) / dphi_dlat
+    Fphi = rho0 * a * cosphi * (ubar_z * heat_flux_ratio - upvp_bar)
+    Fz = rho0 * a * cosphi * (bracket * heat_flux_ratio - zdotup_bar)
 
-    bracket = f - (1.0 / (a * cosphi)) * dudphi_term
+    div_merid = (Fphi * cosphi).differentiate(lat_dim) / dphi_dlat / (a * cosphi)
+    div_vert = Fz.differentiate(p_dim) / dz_dp
+    epfd = div_merid + div_vert
 
-    Fz = rho0 * a * cosphi * (
-        bracket * (vpthp_bar / thbar_z) - zdotup_bar
-    )
+    # Differentiate over the wider latitude domain first, then average 5S-5N.
+    weights = cosphi.sel({lat_dim: slice(-5, 5)})
+    if weights.sizes[lat_dim] == 0:
+        raise ValueError("No reanalysis latitude points in 5S-5N")
 
-    lat_min, lat_max = sorted(lat_bounds)
-    if Fz[lat_dim][0] > Fz[lat_dim][-1]:
-        Fz = Fz.sel({lat_dim: slice(lat_max, lat_min)})
-    else:
-        Fz = Fz.sel({lat_dim: slice(lat_min, lat_max)})
+    def tropical_mean(field):
+        return field.sel({lat_dim: slice(-5, 5)}).weighted(weights).mean(lat_dim)
 
-    weights = np.cos(np.deg2rad(Fz[lat_dim]))
-    Fz_latmean = Fz.weighted(weights).mean(lat_dim)
+    result = xr.Dataset({
+        "Fz_latmean": tropical_mean(Fz),
+        "EPF_divergence_latmean": tropical_mean(epfd),
+    }).rename({p_dim: "plev"})
+    result["plev"].attrs["units"] = "Pa"
+    result["Fz_latmean"].attrs.update({
+        "long_name": "Vertical TEM EP flux, 5S-5N mean", "units": "kg s-2"
+    })
+    result["EPF_divergence_latmean"].attrs.update({
+        "long_name": "Full TEM EP flux divergence, 5S-5N mean",
+        "units": "kg m-1 s-2",
+    })
+    return result
 
-    Fz_latmean.name = "Fz"
-    Fz_latmean.attrs["long_name"] = "Vertical EP flux component in log-pressure height coordinates"
-    Fz_latmean.attrs["units"] = "kg s-2"
+# ------------------------------------------------------------
+# Calculate and save both pressure-grid versions.
+# Select input levels BEFORE calculating theta, EP flux, or
+# either component of EP flux divergence.
+# ------------------------------------------------------------
+CMIP8_HPA = [10., 50., 100., 250., 500., 700., 850., 1000.]
 
-    return Fz_latmean
-print("calculating EPF_z...")
-Fz_era5 = compute_Fz_latmean(
-    u_era5, v_era5, w_era5, t_era5,
-    lat_bounds=(-5, 5),
-    lon_dim="longitude",
-    lat_dim="latitude",
-    p_dim="level",
-)
-print(Fz_era5.level.values)
-print("monthly...")
-Fz_era5_monthly = Fz_era5.resample(time="MS").mean()
-Fz_era5_monthly.name = "Fz"
-Fz_era5_monthly.attrs["long_name"] = "Monthly mean vertical EP flux component"
-Fz_era5_monthly.attrs["frequency"] = "monthly mean from daily ERA5 values"
-print("loading into memory...")
-Fz_era5_monthly = Fz_era5_monthly.load()
+native_fields = (u_era5, v_era5, w_era5, t_era5)
 
-print("saving...")
-outfile = f"/glade/derecho/scratch/kkoepnick/era5_daily/Fz_era5_{year}.nc"
-Fz_era5_monthly.to_netcdf(outfile)
+# .sel requires these exact levels to exist in every ERA5 field.
+# It will fail clearly if an input is missing a requested level.
+coarse_fields = tuple(da.sel(level=CMIP8_HPA) for da in native_fields)
 
-print("done :)")
+print("Native ERA5 levels (hPa):", np.asarray(t_era5.level.values), flush=True)
+print("Eight-level calculation (hPa):", np.asarray(coarse_fields[3].level.values), flush=True)
+
+runs = [("8-level", coarse_fields, Path("/glade/derecho/scratch/kkoepnick/era5_daily_8lev")), 
+        ("native", native_fields, Path("/glade/derecho/scratch/kkoepnick/era5_daily"))]
+
+for grid_name, fields, output_dir in runs:
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    daily_path = output_dir / f"ERA5_EPflux_daily_{year}.nc"
+    monthly_path = output_dir / f"ERA5_EPflux_monthly_{year}.nc"
+
+    if daily_path.exists() and monthly_path.exists():
+        print(f"{grid_name}: both outputs already exist for {year}; skipping", flush=True)
+        continue
+
+    print(f"Calculating daily EP flux and full divergence on the {grid_name} grid...", flush=True)
+    daily = compute_epf_tem(*fields, lon_dim="longitude", lat_dim="latitude", p_dim="level")
+    daily.attrs["frequency"] = "daily means from ERA5 input"
+    daily.attrs["pressure_grid"] = grid_name
+
+    print(f"Computing {grid_name} daily diagnostics...", flush=True)
+    with dask.config.set(scheduler="single-threaded"):
+        with ProgressBar():
+            daily = daily.load()
+
+    daily.to_netcdf(daily_path)
+    print(f"saved: {daily_path}", flush=True)
+
+    monthly = daily.resample(time="MS").mean(keep_attrs=True)
+    monthly.attrs["frequency"] = ("monthly means of daily ERA5 diagnostics")
+    monthly.to_netcdf(monthly_path)
+    print(f"saved: {monthly_path}", flush=True)
+
+    del daily, monthly
+
+print("done :)", flush=True)

@@ -77,7 +77,7 @@ def load_jra55_daily(code, short_name, varname):
     if lev_name not in ds.coords:
         raise KeyError(f"Expected pressure coord '{lev_name}' not found. Coords: {list(ds.coords)}")
 
-    da = ds[varname].sel(latitude=slice(5, -5), time=slice(start, end),)
+    da = ds[varname].sel(latitude=slice(10, -10), time=slice(start, end),)
 
     da = da.resample(time="1D").mean()
 
@@ -93,108 +93,143 @@ v_jra55 = load_jra55_daily("034", "vgrd", "v")
 w_jra55 = load_jra55_daily("039", "vvel", "w")
 t_jra55 = load_jra55_daily("011", "tmp",  "t")
 
-def compute_Fz_latmean(
-    u, v, omega, T,
-    lat_bounds=(-5, 5),
-    lon_dim="longitude",
-    lat_dim="latitude",
-    p_dim="level",
-):
-    a = 6.371e6
+def compute_epf_tem(u, v, omega, T, lon_dim="longitude", lat_dim="latitude", p_dim="level"):
+    """Daily TEM Fz and full divergence, matching ep-flux-cmip6-2.py."""
+    a = 6_371_000.0
     Omega = 7.292115e-5
     Rd = 287.05
     Cp = 1004.0
     P0 = 100000.0
     H = 7000.0
 
+    # Reanalysis pressure coordinates are normally hPa; use Pa as in CMIP.
     p = u[p_dim]
     p_pa = p * 100.0 if float(p.max()) < 2000 else p
-
     u = u.assign_coords({p_dim: p_pa})
     v = v.assign_coords({p_dim: p_pa})
     omega = omega.assign_coords({p_dim: p_pa})
     T = T.assign_coords({p_dim: p_pa})
+    u, v, omega, T = xr.align(u, v, omega, T, join="inner")
 
-    if not np.all(np.diff(p_pa.values) > 0):
-        u = u.sortby(p_dim)
-        v = v.sortby(p_dim)
-        omega = omega.sortby(p_dim)
-        T = T.sortby(p_dim)
-    p_pa = u[p_dim]
+    u = u.sortby(p_dim)
+    v = v.sortby(p_dim)
+    omega = omega.sortby(p_dim)
+    T = T.sortby(p_dim)
+    u = u.sortby(lat_dim)
+    v = v.sortby(lat_dim)
+    omega = omega.sortby(lat_dim)
+    T = T.sortby(lat_dim)
 
-    latr = np.deg2rad(u[lat_dim])
-    cosphi = xr.DataArray(np.cos(latr), dims=[lat_dim], coords={lat_dim: u[lat_dim]})
-    f = xr.DataArray(2.0 * Omega * np.sin(latr), dims=[lat_dim], coords={lat_dim: u[lat_dim]})
+    p = T[p_dim]
+    lat = T[lat_dim]
+    if p.size < 3 or lat.size < 3:
+        raise ValueError("EP flux divergence requires at least three pressure levels and latitudes")
 
-    theta = T * (P0 / p_pa) ** (Rd / Cp)
+    phi = xr.DataArray(np.deg2rad(lat.values), dims=(lat_dim,), coords={lat_dim: lat})
+    cosphi = np.cos(phi)
+    f = 2.0 * Omega * np.sin(phi)
+    zstar = -H * np.log(p / P0)
+    dz_dp = zstar.differentiate(p_dim)
+    dphi_dlat = phi.differentiate(lat_dim)
 
+    theta = T * (P0 / p) ** (Rd / Cp)
     ubar = u.mean(lon_dim)
     thbar = theta.mean(lon_dim)
+    Tbar = T.mean(lon_dim)
 
     up = u - ubar
     vp = v - v.mean(lon_dim)
     thp = theta - thbar
-
     vpthp_bar = (vp * thp).mean(lon_dim)
+    upvp_bar = (up * vp).mean(lon_dim)
 
-    zstar = xr.DataArray(
-        -H * np.log(p_pa / P0),
-        dims=[p_dim],
-        coords={p_dim: p_pa},
-    )
-
-    thbar_z = thbar.differentiate(p_dim) / zstar.differentiate(p_dim)
+    rho0 = p / (Rd * Tbar)
+    thbar_z = thbar.differentiate(p_dim) / dz_dp
     thbar_z = thbar_z.where(np.abs(thbar_z) > 1e-10)
+    ubar_z = ubar.differentiate(p_dim) / dz_dp
 
-    zdot = -H * omega / p_pa
+    # omega = dp/dt; zdot = d[-H ln(p/P0)]/dt.
+    zdot = -H * omega / p
     zdotp = zdot - zdot.mean(lon_dim)
     zdotup_bar = (zdotp * up).mean(lon_dim)
 
-    Tbar = T.mean(lon_dim)
-    rho0 = p_pa / (Rd * Tbar)
+    d_ubarcos_dphi = (ubar * cosphi).differentiate(lat_dim) / dphi_dlat
+    bracket = f - d_ubarcos_dphi / (a * cosphi)
+    heat_flux_ratio = vpthp_bar / thbar_z
 
-    phi = xr.DataArray(latr, dims=[lat_dim], coords={lat_dim: u[lat_dim]})
-    dphi_dlat = phi.differentiate(lat_dim)
-    dudphi_term = (ubar * cosphi).differentiate(lat_dim) / dphi_dlat
+    Fphi = rho0 * a * cosphi * (ubar_z * heat_flux_ratio - upvp_bar)
+    Fz = rho0 * a * cosphi * (bracket * heat_flux_ratio - zdotup_bar)
 
-    bracket = f - (1.0 / (a * cosphi)) * dudphi_term
+    div_merid = (Fphi * cosphi).differentiate(lat_dim) / dphi_dlat / (a * cosphi)
+    div_vert = Fz.differentiate(p_dim) / dz_dp
+    epfd = div_merid + div_vert
 
-    Fz = rho0 * a * cosphi * (
-        bracket * (vpthp_bar / thbar_z) - zdotup_bar
-    )
+    # Differentiate over the wider latitude domain first, then average 5S-5N.
+    weights = cosphi.sel({lat_dim: slice(-5, 5)})
+    if weights.sizes[lat_dim] == 0:
+        raise ValueError("No reanalysis latitude points in 5S-5N")
 
-    lat_min, lat_max = sorted(lat_bounds)
-    if Fz[lat_dim][0] > Fz[lat_dim][-1]:
-        Fz = Fz.sel({lat_dim: slice(lat_max, lat_min)})
-    else:
-        Fz = Fz.sel({lat_dim: slice(lat_min, lat_max)})
+    def tropical_mean(field):
+        return field.sel({lat_dim: slice(-5, 5)}).weighted(weights).mean(lat_dim)
 
-    weights = np.cos(np.deg2rad(Fz[lat_dim]))
-    Fz_latmean = Fz.weighted(weights).mean(lat_dim)
+    result = xr.Dataset({
+        "Fz_latmean": tropical_mean(Fz),
+        "EPF_divergence_latmean": tropical_mean(epfd),
+    }).rename({p_dim: "plev"})
+    result["plev"].attrs["units"] = "Pa"
+    result["Fz_latmean"].attrs.update({
+        "long_name": "Vertical TEM EP flux, 5S-5N mean", "units": "kg s-2"
+    })
+    result["EPF_divergence_latmean"].attrs.update({
+        "long_name": "Full TEM EP flux divergence, 5S-5N mean",
+        "units": "kg m-1 s-2",
+    })
+    return result
 
-    Fz_latmean.name = "Fz"
-    Fz_latmean.attrs["long_name"] = "Vertical EP flux component in log-pressure height coordinates"
-    Fz_latmean.attrs["units"] = "kg s-2"
+# Compute daily wave covariances and derivatives before monthly averaging.
+# ------------------------------------------------------------
+# Calculate both native-grid and eight-level EP flux diagnostics
+# ------------------------------------------------------------
+CMIP8_HPA = [10., 50., 100., 250., 500., 700., 850., 1000.]
 
-    return Fz_latmean
-print("calculating EPF_z...")
-Fz_jra55 = compute_Fz_latmean(
-    u_jra55, v_jra55, w_jra55, t_jra55,
-    lat_bounds=(-5, 5),
-    lon_dim="longitude",
-    lat_dim="latitude",
-    p_dim="level",
-)
-print("monthly...")
-Fz_jra55_monthly = Fz_jra55.resample(time="MS").mean()
-Fz_jra55_monthly.name = "Fz"
-print("loading into memory...")
-Fz_jra55_monthly = Fz_jra55_monthly.load()
-Fz_jra55_monthly.attrs["long_name"] = "Monthly mean vertical EP flux component in log-pressure height coordinates"
-Fz_jra55_monthly.attrs["frequency"] = "monthly mean from daily JRA-55 values"
-Fz_jra55_monthly.attrs["units"] = "kg s-2"
-print("saving...")
-outfile = f"/glade/derecho/scratch/kkoepnick/jra55_daily/Fz_jra55_{year}.nc"
+native_fields = (u_jra55, v_jra55, w_jra55, t_jra55)
 
-Fz_jra55_monthly.to_netcdf(outfile)
-print("done :)")
+# JRA-55's "level" coordinate is in hPa here. Require exact levels.
+coarse_fields = tuple(da.sel(level=CMIP8_HPA) for da in native_fields)
+
+print("Native JRA-55 levels (hPa):", t_jra55.level.values, flush=True)
+print("Eight-level calculation (hPa):",
+      coarse_fields[3].level.values, flush=True)
+
+runs = [("8-level", coarse_fields, Path("/glade/derecho/scratch/kkoepnick/jra55_daily_8lev")),
+        ("native", native_fields, Path("/glade/derecho/scratch/kkoepnick/jra55_daily"))]
+
+for grid_name, fields, output_dir in runs:
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    daily_path = output_dir / f"JRA55_EPflux_daily_{year}.nc"
+    monthly_path = output_dir / f"JRA55_EPflux_monthly_{year}.nc"
+
+    if daily_path.exists() and monthly_path.exists():
+        print(f"{grid_name}: both outputs already exist for {year}; skipping", flush=True)
+        continue
+
+    print(f"Calculating JRA-55 EP flux and full divergence on the {grid_name} grid...", flush=True)
+    daily = compute_epf_tem(*fields, lon_dim="longitude", lat_dim="latitude", p_dim="level")
+    daily.attrs["frequency"] = "daily means from JRA55 input"
+    daily.attrs["pressure_grid"] = grid_name
+
+    print(f"Computing {grid_name} daily diagnostics...", flush=True)
+    daily = daily.load()
+
+    daily.to_netcdf(daily_path)
+    print(f"saved: {daily_path}", flush=True)
+
+    monthly = daily.resample(time="MS").mean(keep_attrs=True)
+    monthly.attrs["frequency"] = ("monthly means of daily JRA55 diagnostics")
+    monthly.to_netcdf(monthly_path)
+    print(f"saved: {monthly_path}", flush=True)
+
+    del daily, monthly
+
+print("done :)", flush=True)
